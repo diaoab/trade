@@ -8,7 +8,7 @@ from api.config.db import get_db
 from api.errors.app_error import ValidationError
 from api.middlewares.auth import current_user
 from api.models import User
-from api.services import assistant_service, market_service
+from api.services import assistant_service, board_service, market_service
 from api.services.portfolio_service import require_structure
 from api.utils.response import ok, revalidated
 from api.validations.market_validation import ChatIn
@@ -39,6 +39,14 @@ def overview(request: Request, user: User = Depends(current_user)):
         key,
         lambda: market_service.market_overview(user.preferences, key)
     )
+
+
+def board(request: Request, user: User = Depends(current_user)):
+    """Toute la cote de la BRVM : cours, variations et indices."""
+
+    board_service.refresh_if_stale()
+
+    return revalidated(request, board_service.version(), board_service.board)
 
 
 def analysis(symbol: str, request: Request, user: User = Depends(current_user)):

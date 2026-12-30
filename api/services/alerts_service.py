@@ -17,7 +17,7 @@ import pandas as pd
 from core.engine import market_data
 from core.engine.analysis import latest_sessions, next_dividend_cutoff
 
-from api.services import market_service
+from api.services import board_service, market_service
 from api.services.account_service import notification_settings
 
 
@@ -119,7 +119,7 @@ def alerts(user):
     - Signaux : favoris et titres detenus des que l'utilisateur en a ; tous
       les titres sinon (nouveau compte, rien encore de choisi)."""
 
-    held = {position.symbol for position in user.positions}
+    held = {board_service.canonical(position.symbol) for position in user.positions}
 
     favorites = set(user.favorites or [])
 

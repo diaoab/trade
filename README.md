@@ -228,9 +228,11 @@ Toutes les réponses JSON ont la même forme :
 | `POST /auth/refresh` | Nouvelle paire de jetons ; l'ancien `refresh_token` est révoqué (réutilisé → toutes les sessions fermées) |
 | `POST /auth/logout`, `PUT /auth/password` | Déconnexion d'un appareil, changement de mot de passe (ferme les autres sessions) |
 | `GET/DELETE /account/me`, `GET/PUT /account/preferences` | Profil, suppression du compte, réglages d'analyse |
+| `GET /market/board` (et `/demo/market/board` sans compte) | Toute la cote de la BRVM : cours, variations, indices |
 | `GET /market`, `GET /structures`, `GET /structures/{symbol}/analysis` | Vue du marché, liste des titres, analyse détaillée |
 | `POST /structures/{symbol}/assistant` | Question à l'assistant (quota quotidien selon l'offre) |
 | `GET /portfolio`, `POST /portfolio/positions`, `DELETE /portfolio/positions/{id}` | Portefeuille |
+| `POST /portfolio/positions/{id}/sale`, `DELETE /portfolio/sales/{id}` | Vendre tout ou partie d'une ligne, annuler une vente |
 | `GET /billing/offer`, `POST /billing/checkout`, `POST /billing/confirm` | Offre Pro et paiement PayDunya |
 | `GET /billing/return`, `POST /billing/ipn` | Retour du client et notification PayDunya |
 | `GET /admin/stats` | Indicateurs du tableau de bord du back-office |

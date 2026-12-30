@@ -22,6 +22,9 @@ data/*.xlsx
 data/.cache/
 data/_archive/
 
+# Derniere cote de la BRVM, relue automatiquement (board_service).
+data/brvm.json
+
 # Reglages utilisateur (palette, indicateurs, poids) : etat local a la
 # machine, pas des donnees de projet a partager.
 data/preferences.json

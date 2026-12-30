@@ -10,13 +10,15 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from api.config import settings
-from api.config.db import get_db
+from api.config.db import engine, get_db
 from api.config.security import CORS_CONFIG
 from api.middlewares.error_handler import register_error_handlers
 from api.middlewares.rate_limit import GlobalRateLimitMiddleware
@@ -30,6 +32,37 @@ from api.utils.response import fail
 configure_logging()
 
 logger = logging.getLogger("api.startup")
+
+
+def missing_migration(bind):
+    """Version attendue si le schema de la base est en retard, sinon None."""
+
+    scripts = ScriptDirectory(str(settings.BASE_DIR / "api" / "migrations"))
+
+    with bind.connect() as connection:
+        current = MigrationContext.configure(connection).get_current_revision()
+
+    head = scripts.get_current_head()
+
+    return head if current != head else None
+
+
+def check_schema():
+    """Une base en retard d'une migration donne des erreurs 503 sans rapport
+    apparent : le dire des le demarrage, avec la commande a lancer."""
+
+    try:
+        expected = missing_migration(engine)
+    except Exception:
+        logger.exception("Version du schema de la base illisible")
+        return
+
+    if expected:
+        logger.error(
+            "Base %s pas a jour (version %s attendue) : lancer "
+            "python -m alembic upgrade head avec la meme DATABASE_URL",
+            engine.url.render_as_string(hide_password=True), expected
+        )
 
 
 def warm_market_cache():
@@ -51,6 +84,8 @@ def warm_market_cache():
 
 @asynccontextmanager
 async def lifespan(app):
+
+    check_schema()
 
     if settings.WARM_CACHE:
         # En arriere-plan : l'API repond (et /health passe) sans attendre.

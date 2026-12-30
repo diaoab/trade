@@ -73,6 +73,12 @@ class User(Base):
         order_by="Position.buy_date"
     )
 
+    sales: Mapped[List["Sale"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        order_by="Sale.sell_date.desc(), Sale.id.desc()"
+    )
+
     @property
     def is_admin(self):
         return self.role == "admin"

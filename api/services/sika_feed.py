@@ -7,8 +7,9 @@ de la BRVM : ouverture, plus haut, plus bas, volume et dernier cours de la
 seance en cours (ou de la derniere seance close). Elle n'est pas datee : la
 seance est deduite du calendrier de la BRVM (cf. session_date).
 
-Seuls les titres deja suivis par l'application sont mis a jour : une seule
-seance ne suffit pas a analyser un nouveau titre.
+Toute la cote est gardee pour l'affichage (cf. board_service), mais seuls les
+titres deja suivis par l'application ont leur historique mis a jour : une
+seule seance ne suffit pas a analyser un nouveau titre.
 
 Avant une mise en production, verifier avec Sika Finance les conditions de
 reutilisation de ces cours.
@@ -56,6 +57,11 @@ class _TableParser(HTMLParser):
         self._cell = None
         self._depth = 0
 
+        # Code BRVM de chaque titre, lu dans le lien de son nom
+        # (/marches/cotation_SNTS.sn -> "SNTS").
+        self.tickers = {}
+        self._ticker = None
+
     def handle_starttag(self, tag, attrs):
         if tag == "table":
             self._depth += 1
@@ -64,11 +70,18 @@ class _TableParser(HTMLParser):
             self._row = []
         elif tag in ("td", "th") and self._row is not None:
             self._cell = []
+        elif tag == "a" and self._cell is not None:
+            link = re.search(r"cotation_([A-Za-z0-9]+)", dict(attrs).get("href") or "")
+            self._ticker = link.group(1).upper() if link else None
 
     def handle_endtag(self, tag):
         if tag in ("td", "th") and self._cell is not None:
-            self._row.append(" ".join("".join(self._cell).split()))
+            text = " ".join("".join(self._cell).split())
+            if self._ticker:
+                self.tickers.setdefault(text, self._ticker)
+            self._row.append(text)
             self._cell = None
+            self._ticker = None
         elif tag == "tr" and self._row is not None:
             if self._row:
                 self.tables[-1].append(self._row)
@@ -132,6 +145,39 @@ def parse_page(content):
     raise ValueError("Tableau des actions introuvable sur la page Sika Finance.")
 
 
+def parse_board(content):
+    """Toute la cote : {"stocks": [...], "indices": [...]}, avec la
+    variation de la seance donnee par la page."""
+
+    from api.services.board_service import INDICES
+
+    parser = _TableParser()
+    parser.feed(content if isinstance(content, str) else content.decode("utf-8", "replace"))
+
+    stocks = {
+        record["name"]: record
+        for record in parse_page(content).to_dict("records")
+        if record["name"] in parser.tickers
+    }
+
+    indices = {}
+
+    for table in parser.tables:
+        for cells in table[1:]:
+
+            pct = _number(cells[-1])
+
+            if cells[0] in stocks and len(cells) >= len(STOCK_COLUMNS):
+                stocks[cells[0]].update(ticker=parser.tickers[cells[0]], pct=pct)
+            elif cells[0] in INDICES and len(cells) >= 6 and _number(cells[-2]):
+                indices[cells[0]] = {"name": INDICES[cells[0]], "value": _number(cells[-2]), "pct": pct}
+
+    return {
+        "stocks": list(stocks.values()),
+        "indices": [indices[name] for name in INDICES if name in indices]
+    }
+
+
 def session_date(now=None, extra_holidays=None):
     """Seance dont la page affiche les cours : aujourd'hui si c'est un jour
     de bourse et que la seance a ouvert, sinon la seance precedente."""
@@ -156,26 +202,16 @@ def known_rows(page, day):
 
     structures = market_data.get_structures()
 
-    wanted = {
-        market_data._name_key(structure["name"]): structure["name"]
-        for structure in structures.values()
-    }
-    wanted.update({
-        market_data._name_key(symbol): structure["name"]
-        for symbol, structure in structures.items()
-    })
-    wanted.update({
-        market_data._name_key(alias): structure["name"]
-        for structure in structures.values()
-        for alias in structure.get("aliases", [])
-    })
+    keys = market_data.structure_keys(structures)
 
     rows = []
     found = set()
 
     for record in page.to_dict("records"):
 
-        name = wanted.get(market_data._name_key(record["name"]))
+        symbol = keys.get(market_data._name_key(record["name"]))
+
+        name = structures[symbol]["name"] if symbol else None
 
         if name is None or name in found:
             continue
@@ -208,6 +244,7 @@ def refresh(client=None, now=None, force=False):
     Une lecture de moins de MIN_INTERVAL_SECONDS rend le rapport precedent
     (sauf force=True)."""
 
+    from api.services import board_service
     from api.services.quotes_feed import apply_feed
 
     with _lock:
@@ -215,8 +252,12 @@ def refresh(client=None, now=None, force=False):
         if not force and _last["report"] and time.monotonic() - _last["at"] < MIN_INTERVAL_SECONDS:
             return {**_last["report"], "cached": True}
 
-        page = parse_page(fetch(client))
+        content = fetch(client)
+        page = parse_page(content)
         day = session_date(now)
+
+        board_service.save(parse_board(content), day)
+
         rows, missing = known_rows(page, day)
 
         report = {

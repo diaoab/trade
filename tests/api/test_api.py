@@ -1160,6 +1160,25 @@ def test_migrations_match_models(tmp_path):
     command.downgrade(config, "base")
 
 
+def test_outdated_database_is_reported(tmp_path):
+
+    from alembic import command
+    from alembic.config import Config
+
+    from api.main import missing_migration
+
+    url = f"sqlite:///{tmp_path / 'retard.db'}"
+
+    config = Config(str(settings.BASE_DIR / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", url)
+
+    command.upgrade(config, "0007")
+    assert missing_migration(create_engine(url)) is not None
+
+    command.upgrade(config, "head")
+    assert missing_migration(create_engine(url)) is None
+
+
 def test_alerts_signal_changes_and_seen(client, monkeypatch):
 
     from api.services import alerts_service, market_service
@@ -1577,3 +1596,212 @@ def test_sika_alias_links_a_stock_named_differently(client):
     assert rows.to_dict("records")[0]["name"] == "BIBI CI" and missing == []
 
     assert market_data.match_structure_name("BICICI") == "BIBI CI"
+
+
+# =========================================================
+# TOUTE LA COTE, TITRES DEJA DETENUS, VENTES
+# =========================================================
+
+@pytest.fixture
+def sika(client, monkeypatch):
+    """Page Sika Finance du 18/11/2026, sans reseau."""
+
+    from api.services import board_service, sika_feed
+
+    calls = []
+
+    def fetch(client=None):
+        calls.append(1)
+        return SIKA_PAGE.replace("<a>AUTRE", '<a href="/marches/cotation_AUTR.ci">AUTRE').encode()
+
+    monkeypatch.setattr(sika_feed, "fetch", fetch)
+    monkeypatch.setattr(sika_feed, "session_date", lambda now=None: pd.Timestamp("2026-11-18"))
+    monkeypatch.setattr(settings, "AUTO_REFRESH_QUOTES", True)
+
+    sika_feed._last.update(at=0.0, report=None)
+    board_service._tried["at"] = None
+
+    yield calls
+
+    sika_feed._last.update(at=0.0, report=None)
+    board_service._tried["at"] = None
+
+
+def test_board_lists_every_brvm_stock(client, sika):
+
+    headers = _signup(client)
+
+    board = _data(client.get(f"{V1}/market/board", headers=headers))
+
+    assert board["date"] == "2026-11-18"
+    assert board["indices"] == [{"name": "BRVM Composite", "value": 512.94, "pct": 0.02}]
+
+    by_symbol = {stock["symbol"]: stock for stock in board["stocks"]}
+
+    assert set(by_symbol) == {"TEST", "AUTR"}
+    assert by_symbol["TEST"]["analysed"] is True and by_symbol["TEST"]["pct"] == -1.09
+    assert by_symbol["AUTR"]["analysed"] is False and by_symbol["AUTR"]["close"] == 50
+
+    # Cote deja lue : la page n'est pas redemandee, et l'ETag suffit.
+    again = client.get(f"{V1}/demo/market/board")
+    assert again.status_code == 200 and len(sika) == 1
+    assert client.get(f"{V1}/demo/market/board", headers={"If-None-Match": again.headers["etag"]}).status_code == 304
+
+
+def test_board_survives_an_unavailable_page(client, sika, monkeypatch):
+
+    from api.services import sika_feed
+
+    def broken(client=None):
+        sika.append(1)
+        raise RuntimeError("hors ligne")
+
+    monkeypatch.setattr(sika_feed, "fetch", broken)
+
+    # Les titres suivis restent visibles, et l'echec n'est pas retente a
+    # chaque requete.
+    for _ in range(2):
+        board = _data(client.get(f"{V1}/demo/market/board"))
+        assert [stock["symbol"] for stock in board["stocks"]] == ["TEST"]
+
+    assert len(sika) == 1
+
+
+def test_board_freshness():
+
+    import datetime as dt
+
+    from api.services.board_service import is_stale
+
+    utc = dt.timezone.utc
+    friday, monday = pd.Timestamp("2026-11-20"), pd.Timestamp("2026-11-23")
+
+    def snapshot(hour):
+        return {"date": "2026-11-20", "fetched_at": dt.datetime(2026, 11, 20, hour, 0, tzinfo=utc).isoformat()}
+
+    assert not is_stale(snapshot(11), dt.datetime(2026, 11, 20, 11, 5, tzinfo=utc), friday)
+    assert is_stale(snapshot(11), dt.datetime(2026, 11, 20, 11, 30, tzinfo=utc), friday)
+    # Lue apres la cloture : valable tout le week-end, plus le lundi.
+    assert not is_stale(snapshot(17), dt.datetime(2026, 11, 22, 12, 0, tzinfo=utc), friday)
+    assert is_stale(snapshot(17), dt.datetime(2026, 11, 23, 10, 0, tzinfo=utc), monday)
+
+
+def test_stock_without_history_can_be_held(client, sika):
+
+    headers = _signup(client)
+
+    client.get(f"{V1}/market/board", headers=headers)
+
+    added = client.post(f"{V1}/portfolio/positions", headers=headers, json={
+        "symbol": "AUTR", "quantity": 10, "owned": True, "buy_price": 40, "buy_date": "2024-03-01"
+    })
+
+    assert added.status_code == 201
+
+    position = _data(added)["positions"][0]
+
+    assert (position["name"], position["analysed"]) == ("AUTRE TITRE", False)
+    assert position["buy_price"] == 40 and position["buy_date"] == "2024-03-01"
+    assert position["valuation"]["gain"] == pytest.approx(100)
+
+    # Le titre devient suivi sous un autre symbole : la ligne le suit.
+    market_data.save_uploaded_structure(
+        _workbook(pd.DataFrame({"Date": pd.bdate_range("2025-01-01", periods=80), "Close": 60.0, "Volume": 1})), "AUTRE TITRE"
+    )
+
+    position = _data(client.get(f"{V1}/portfolio", headers=headers))["positions"][0]
+
+    assert position["analysed"] is True and position["symbol"] != "AUTR" and position["last_close"] == 60
+
+
+def _workbook(frame):
+
+    import io
+
+    buffer = io.BytesIO()
+    frame.to_excel(buffer, index=False)
+    buffer.seek(0)
+
+    return buffer
+
+
+@pytest.mark.parametrize("change", [
+    {"buy_price": None}, {"buy_date": None}, {"buy_price": 0}, {"buy_date": "2999-01-01"}, {"buy_date": "1990-01-01"}
+])
+def test_own_purchase_is_checked(client, change):
+
+    body = {"symbol": "TEST", "quantity": 1, "owned": True, "buy_price": 900, "buy_date": "2025-02-03", **change}
+
+    response = client.post(f"{V1}/portfolio/positions", headers=_signup(client), json=body)
+
+    assert response.status_code in (400, 422), response.json()
+
+
+def test_unknown_stock_is_refused(client):
+
+    response = client.post(f"{V1}/portfolio/positions", headers=_signup(client), json={
+        "symbol": "INCONNU", "quantity": 1, "owned": True, "buy_price": 900, "buy_date": "2025-02-03"
+    })
+
+    assert response.status_code == 404
+
+
+def test_portfolio_day_gain(client):
+
+    headers = _signup(client)
+
+    body = {"symbol": "TEST", "quantity": 10, "owned": True, "buy_price": 900}
+
+    _data(client.post(f"{V1}/portfolio/positions", headers=headers, json={**body, "buy_date": "2025-02-03"}))
+
+    closes = market_service.load_prepared("TEST")["Close"]
+
+    day = _data(client.get(f"{V1}/portfolio", headers=headers))["totals"]["day"]
+
+    assert day["amount"] == pytest.approx(10 * (closes.iloc[-1] - closes.iloc[-2]))
+    assert day["pct"] == pytest.approx((closes.iloc[-1] / closes.iloc[-2] - 1) * 100)
+
+
+def test_sell_part_then_all_then_cancel(client):
+
+    alice, bob = _signup(client, "alice@example.com"), _signup(client, "bob@example.com")
+
+    position = _data(client.post(f"{V1}/portfolio/positions", headers=alice, json={
+        "symbol": "TEST", "quantity": 10, "owned": True, "buy_price": 1000, "buy_date": "2025-02-03"
+    }))["positions"][0]
+
+    url = f"{V1}/portfolio/positions/{position['id']}/sale"
+
+    sale = {"quantity": 4, "price": 1200, "date": "2025-03-03"}
+
+    # Trop d'actions, avant l'achat, dans le futur, position d'un autre.
+    assert client.post(url, headers=alice, json={**sale, "quantity": 11}).status_code == 422
+    assert client.post(url, headers=alice, json={**sale, "date": "2025-01-01"}).status_code == 422
+    assert client.post(url, headers=alice, json={**sale, "date": "2999-01-01"}).status_code == 422
+    assert client.post(url, headers=bob, json=sale).status_code == 404
+
+    body = _data(client.post(url, headers=alice, json=sale))
+
+    # 4 x 200 de gain, moins 2 % de frais sur 4 000 investis.
+    assert body["positions"][0]["quantity"] == 6
+    assert body["sales"][0]["net"] == pytest.approx(720)
+    assert body["totals"]["realized"] == pytest.approx(720)
+    assert body["totals"]["cost"] == pytest.approx(6000)
+
+    body = _data(client.post(url, headers=alice, json={**sale, "quantity": 6}))
+
+    assert body["positions"] == [] and len(body["sales"]) == 2
+
+    first, second = body["sales"][1]["id"], body["sales"][0]["id"]
+
+    assert client.delete(f"{V1}/portfolio/sales/{first}", headers=bob).status_code == 404
+
+    client.delete(f"{V1}/portfolio/sales/{first}", headers=alice)
+    body = _data(client.delete(f"{V1}/portfolio/sales/{second}", headers=alice))
+
+    # Les deux ventes annulees reforment une seule ligne.
+    assert [p["quantity"] for p in body["positions"]] == [10] and body["sales"] == []
+
+    # Un compte avec des ventes se supprime entierement.
+    _data(client.post(f"{V1}/portfolio/positions/{body['positions'][0]['id']}/sale", headers=alice, json=sale))
+    assert client.delete(f"{V1}/account/me", headers=alice).status_code == 200

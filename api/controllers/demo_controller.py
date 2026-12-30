@@ -8,7 +8,7 @@ favoris, alertes, assistant, reglages) reste sur les routes authentifiees.
 from fastapi import Request
 
 from api.errors.app_error import ValidationError
-from api.services import market_service
+from api.services import board_service, market_service
 from api.services.portfolio_service import require_structure
 from api.utils.response import revalidated
 
@@ -18,6 +18,14 @@ def overview(request: Request):
     key = market_service.result_key("market", None)
 
     return revalidated(request, key, lambda: market_service.market_overview(None, key))
+
+
+def board(request: Request):
+    """Toute la cote de la BRVM : cours, variations et indices."""
+
+    board_service.refresh_if_stale()
+
+    return revalidated(request, board_service.version(), board_service.board)
 
 
 def analysis(symbol: str, request: Request):

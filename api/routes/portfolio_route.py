@@ -9,3 +9,5 @@ router = APIRouter(prefix="/portfolio", tags=["Portefeuille"], dependencies=[aut
 router.add_api_route("", controller.get_portfolio, methods=["GET"])
 router.add_api_route("/positions", controller.add_position, methods=["POST"], status_code=201)
 router.add_api_route("/positions/{position_id}", controller.delete_position, methods=["DELETE"])
+router.add_api_route("/positions/{position_id}/sale", controller.sell_position, methods=["POST"], status_code=201)
+router.add_api_route("/sales/{sale_id}", controller.cancel_sale, methods=["DELETE"])

@@ -671,7 +671,7 @@ def read_workbook(path):
 
     df = pd.read_excel(path)
 
-    partial = copy.with_name(f"{copy.name}.{os.getpid()}.tmp")
+    partial = copy.with_name(f"{copy.name}.{os.getpid()}-{threading.get_ident()}.tmp")
 
     try:
 
@@ -760,6 +760,19 @@ def load_all_structures():
             )
 
     return loaded
+
+
+def structure_keys(structures):
+    """{nom normalise: symbole} des titres suivis, sous tous leurs noms : nom
+    affiche, symbole et alias."""
+
+    keys = {}
+
+    for symbol, structure in structures.items():
+        for name in (structure["name"], symbol, *structure.get("aliases", [])):
+            keys[_name_key(name)] = symbol
+
+    return keys
 
 
 def _name_key(name):
