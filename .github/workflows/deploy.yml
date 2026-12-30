@@ -1,0 +1,42 @@
+name: Deploy to VPS
+
+# Deploiement apres le succes de la CI sur main : jamais de code dont les
+# tests echouent en production. (GitHub ne lit ce fichier que sur main.)
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+# Un deploiement a la fois, jamais interrompu au milieu d'une migration.
+concurrency:
+  group: deploy-trade-api
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Deploy via SSH
+        # Action tierce qui recoit la cle SSH : figee sur un commit precis (v1.0.3).
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262
+        env:
+          # Le commit teste par la CI, pas la tete de main du moment.
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          envs: COMMIT
+          # Le build de l'image (pandas, xgboost, scikit-learn) depasse les
+          # 10 minutes par defaut d'appleboy/ssh-action.
+          command_timeout: "30m"
+          # Sauvegarde, build, bascule et retour arriere : deploy/deploy.sh.
+          script: |
+            cd /var/www/trade-api && bash deploy/deploy.sh "$COMMIT"
