@@ -6,10 +6,12 @@ soit lu exactement de la meme facon des deux cotes.
 """
 
 import datetime
+import io
 import json
 import logging
 import os
 import re
+import threading
 import unicodedata
 
 import pandas as pd
@@ -420,17 +422,27 @@ def _read_registry():
         return {}
 
 
+def _replace_file(path, content):
+    """Ecrit content (octets) puis remplace path d'un coup : une lecture en
+    meme temps, ou une coupure, ne voit jamais un fichier a moitie ecrit."""
+
+    # Nom propre au processus et au fil : l'API et la tache du soir peuvent
+    # ecrire en meme temps. (.tmp : ignore par la recherche des classeurs.)
+    partial = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+
+    try:
+        partial.write_bytes(content)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def _write_registry(registry):
 
-    with open(REGISTRY_PATH, "w", encoding="utf-8") as handle:
-
-        json.dump(
-            registry,
-            handle,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True
-        )
+    _replace_file(
+        REGISTRY_PATH,
+        json.dumps(registry, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+    )
 
 
 def _symbol_from_path(path):
@@ -834,7 +846,9 @@ def save_uploaded_structure(uploaded_file, name):
 
             report["rows_out"] = len(df)
 
-    df.to_excel(path, index=False)
+    buffer = io.BytesIO()
+    df.to_excel(buffer, index=False)
+    _replace_file(path, buffer.getvalue())
 
     symbol = _symbol_from_path(path)
 

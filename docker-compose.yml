@@ -22,7 +22,7 @@ services:
       - postgres_data_dev:/var/lib/postgresql/data
     # En dev uniquement : port expose pour pgAdmin / DBeaver
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     networks:
       - trade_network
     healthcheck:

@@ -35,6 +35,12 @@ def main(argv=None):
 
     logger.info("Cours mis a jour : %s", json.dumps(report, default=str, ensure_ascii=False))
 
+    # Aucun titre mis a jour (page modifiee, format inconnu) : echec signale,
+    # sinon les cours vieilliraient sans que personne ne le sache.
+    if not any("error" not in item for item in report.values()):
+        logger.error("Aucun titre mis a jour")
+        return 1
+
     if args.retrain:
         return data_service.retrain()
 

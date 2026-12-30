@@ -1,7 +1,8 @@
 # Dependances d'execution de l'API, des services et de l'entrainement.
 # L'interface d'administration (dossier trade_admin) est une app Vite/React séparée.
 # Bornes basses = versions avec lesquelles les tests passent sous
-# Python 3.9 ; rien n'interdit des versions plus recentes.
+# Python 3.9 ; rien n'interdit des versions plus recentes. L'image de
+# production, elle, installe les versions figees de requirements.lock.
 pandas>=2.2
 numpy>=2.0
 openpyxl>=3.1
@@ -18,6 +19,8 @@ anthropic>=0.125
 fastapi>=0.115
 uvicorn>=0.30
 sqlalchemy>=2.0
+# Pilote PostgreSQL (production, docker compose).
+psycopg[binary]>=3.2
 alembic>=1.13
 python-dotenv>=1.0
 pyjwt>=2.8

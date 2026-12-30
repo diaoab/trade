@@ -272,16 +272,18 @@ Toutes les variables sont listées dans [.env.example](.env.example). Avec
 `ENV=production`, l'API refuse de démarrer sans `JWT_SECRET` et
 `JWT_REFRESH_SECRET` distincts, sans PostgreSQL, ou avec `CORS_ORIGINS=*`.
 
-1. Sur un VPS Ubuntu neuf : `sudo bash deploy/setup-server.sh --domain api.exemple.com`
-   (Docker, Nginx, pare-feu, certificat Let's Encrypt).
-2. `git clone` dans `/var/www/trade-api`, `cp .env.example .env`, remplir.
-3. `docker compose -f docker-compose.prod.yml up -d --build` : PostgreSQL
-   et l'API (migrations appliquées au démarrage), publiée sur
-   `127.0.0.1:8000` derrière Nginx.
-4. `crontab deploy/crontab` : cours du soir et réentraînement (lundi-vendredi
-   18 h 30 UTC), purge des jetons expirés, sauvegarde quotidienne de la base
-   et des données (`deploy/backup-postgres.sh`, copie Google Drive si rclone
-   est configuré).
+1. Sur un VPS Ubuntu 22.04 ou 24.04 neuf, en root, depuis une copie du dépôt
+   (`git clone` dans `/root`, par exemple) :
+   `bash deploy/setup-server.sh --domain api.exemple.com --admin-domain admin.exemple.com --email moi@exemple.com`
+   (Docker, Nginx, pare-feu, fail2ban, certificats Let's Encrypt).
+2. En tant que `tradeapp` : `git clone` dans `/var/www/trade-api`,
+   `cp .env.example .env && chmod 600 .env`, remplir. L'API refuse de démarrer
+   avec les valeurs d'exemple.
+3. `bash deploy/deploy.sh` : PostgreSQL et l'API (migrations appliquées au
+   démarrage), publiée sur `127.0.0.1:8000` derrière Nginx.
+4. `crontab deploy/crontab` : contrôle du serveur (5 min), cours du soir et
+   réentraînement (lundi-vendredi 18 h 30 UTC), purge des jetons expirés,
+   sauvegarde quotidienne.
 5. Créer le premier administrateur (compte inscrit depuis l'app) :
    `docker compose -f docker-compose.prod.yml exec backend python -m api.scripts.grant_admin moi@exemple.com`,
    puis déployer le back-office (`../trade_admin/README.md`).
@@ -294,9 +296,23 @@ Toutes les variables sont listées dans [.env.example](.env.example). Avec
    ```
 
 Ensuite, chaque push sur `main` dont la CI passe est déployé par
-`.github/workflows/deploy.yml` (secrets `VPS_HOST`, `VPS_USER`,
-`VPS_SSH_KEY`) ; `bash deploy/deploy.sh` fait la même chose à la main.
+`.github/workflows/deploy.yml` (secrets `VPS_HOST`, `VPS_USER` = `tradeapp`,
+`VPS_SSH_KEY`), qui lance `deploy/deploy.sh` avec le commit testé.
 
+- **Retour arrière** : `deploy.sh` sauvegarde la base et garde l'image
+  précédente (`trade-api:previous`). Si la nouvelle version ne répond pas, il
+  annule les migrations et remet l'ancienne en ligne.
+- **Sauvegardes** : `backups/`, 7 jours. Définir `BACKUP_REMOTE` (rclone) pour
+  une copie hors du serveur : sans elle, tout est perdu avec lui. Restaurer :
+  `bash deploy/restore.sh backups/tradeapp_X.sql.gz [backups/tradedata_X.tar.gz]`.
+- **Surveillance** : créer trois contrôles sur healthchecks.io (ou équivalent)
+  et mettre leurs adresses dans `MONITOR_PING_URL`, `REFRESH_PING_URL` et
+  `BACKUP_PING_URL`. Une alerte part si une tâche échoue ou si le serveur se tait.
+- **Versions** : l'image installe `requirements.lock`. Le régénérer après un
+  changement de `requirements.txt` ou pour une mise à jour de sécurité (commande
+  en tête du fichier), puis laisser la CI le valider.
+- **Essais** (Docker) : `bash deploy/test-production.sh` monte la pile complète
+  dans un projet jetable ; `bash deploy/test-nginx.sh deploy/nginx.conf`.
 - **Paiement** : offre Pro payée par PayDunya (`api/services/paydunya.py`).
   Renseigner les clés `PAYDUNYA_*` (mode `test` d'abord) ; chaque paiement
   prolonge l'offre de `PRO_DAYS` jours.

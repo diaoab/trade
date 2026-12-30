@@ -18,12 +18,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Manifeste en premier pour profiter du cache Docker
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.2"
+# requirements.lock fige les versions testees par la CI : deux builds du meme
+# commit donnent la meme image.
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.txt -c requirements.lock
 
 COPY alembic.ini ./
 COPY core core
 COPY api api
+# Registre des titres (noms, alias) : copie sur le volume au premier demarrage.
+COPY data/structures.json defaults/structures.json
 
 # Utilisateur non-root ; dossiers des volumes crees avec les bons droits
 RUN useradd --create-home --uid 1000 app \
@@ -38,6 +42,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 
 # Migrations puis API. Un seul worker : les limites de debit sont en
 # memoire (cf. api/middlewares/rate_limit.py). --proxy-headers : l'IP
-# reelle du client vient de Nginx (X-Forwarded-For) ; le port n'est publie
-# que sur 127.0.0.1, seul Nginx peut donc se presenter en proxy.
-CMD ["sh", "-c", "python -m alembic upgrade head && exec uvicorn api.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]
+# reelle du client vient de Nginx, qui REMPLACE X-Forwarded-For par l'adresse
+# de connexion (deploy/nginx.conf) ; le port n'est publie que sur 127.0.0.1,
+# seul Nginx peut donc se presenter en proxy.
+CMD ["sh", "-c", "{ [ -e \"${DATA_DIR:-/app/data}/structures.json\" ] || cp defaults/structures.json \"${DATA_DIR:-/app/data}/\"; } && python -m alembic upgrade head && exec uvicorn api.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]

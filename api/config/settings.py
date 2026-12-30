@@ -197,6 +197,16 @@ RESET_CODE_MAX_ATTEMPTS = int(os.environ.get("RESET_CODE_MAX_ATTEMPTS", "5"))
 ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
 
 
+# Valeurs d'exemple de .env.example, publiques : jamais de vrais secrets.
+_PLACEHOLDERS = ("CHANGE_MOI", "YOUR_")
+
+MIN_SECRET_LENGTH = 32
+
+
+def _is_placeholder(value):
+    return any(marker in value for marker in _PLACEHOLDERS)
+
+
 def _validate_production():
     """Refuse de demarrer en production avec une configuration dangereuse,
     plutot que de le decouvrir apres coup."""
@@ -208,6 +218,19 @@ def _validate_production():
 
     if JWT_SECRET == JWT_REFRESH_SECRET:
         problems.append("JWT_SECRET et JWT_REFRESH_SECRET doivent etre differents")
+
+    for name, secret in (("JWT_SECRET", JWT_SECRET), ("JWT_REFRESH_SECRET", JWT_REFRESH_SECRET)):
+        if _is_placeholder(secret) or len(secret) < MIN_SECRET_LENGTH:
+            problems.append(f"{name} : valeur d'exemple ou trop courte ({MIN_SECRET_LENGTH} caracteres minimum)")
+
+    if ADMIN_API_KEY and (_is_placeholder(ADMIN_API_KEY) or len(ADMIN_API_KEY) < MIN_SECRET_LENGTH):
+        problems.append(f"ADMIN_API_KEY : valeur d'exemple ou trop courte ({MIN_SECRET_LENGTH} caracteres minimum)")
+
+    if _is_placeholder(DATABASE_URL):
+        problems.append("la base utilise encore le mot de passe de .env.example (DB_PASSWORD)")
+
+    if _is_placeholder(PUBLIC_API_URL) or any(_is_placeholder(origin) for origin in CORS_ORIGINS):
+        problems.append("PUBLIC_API_URL et CORS_ORIGINS contiennent encore les domaines de .env.example")
 
     if "*" in CORS_ORIGINS:
         problems.append("CORS_ORIGINS=* est interdit en production")

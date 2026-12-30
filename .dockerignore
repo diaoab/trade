@@ -25,7 +25,8 @@ deploy
 docs_import
 
 # Donnees locales — en production, sur le volume persistant
-data
+data/*
+!data/structures.json
 models
 results
 logs

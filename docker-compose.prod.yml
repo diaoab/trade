@@ -1,6 +1,6 @@
 # ============================================================
 #  Trade API — Docker Compose PRODUCTION
-#  Usage : docker compose -f docker-compose.prod.yml up -d --build
+#  Usage : bash deploy/deploy.sh   (sauvegarde, build, retour arriere)
 #
 #  Prerequis :
 #   • Fichier .env rempli (copie de .env.example)
@@ -58,7 +58,7 @@ services:
       - "127.0.0.1:8000:8000"
     env_file:
       - .env
-    environment:
+    environment: &backend_env
       ENV:        production
       PORT:       8000
       DB_HOST:    postgres
@@ -67,7 +67,7 @@ services:
       DATA_DIR:   /var/data/data
       MODEL_DIR:  /var/data/models
       RESULT_DIR: /var/data/results
-    volumes:
+    volumes: &backend_volumes
       # Historiques de cours, modele entraine, resultats
       - trade_data:/var/data
       - logs_data:/app/logs
@@ -78,13 +78,37 @@ services:
       options:
         max-size: "20m"
         max-file: "5"
-    # L'entrainement du modele (xgboost) tourne dans ce conteneur.
+    # Un reentrainement lance depuis le back-office tourne dans ce conteneur ;
+    # celui du soir, dans jobs.
     deploy:
       resources:
         limits:
           memory: 1536M
         reservations:
           memory: 256M
+
+  # ── Taches planifiees ──────────────────────────────────────────────────────
+  # Meme image, conteneur ephemere avec sa propre limite de memoire :
+  #   docker compose -f docker-compose.prod.yml run --rm jobs python -m ...
+  # Le profil evite que « up » le demarre.
+  jobs:
+    image: trade-api:latest
+    profiles: ["jobs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment: *backend_env
+    volumes: *backend_volumes
+    networks:
+      - trade_network
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
 
 networks:
   trade_network:
