@@ -107,9 +107,12 @@ def _is_stale(last_date, today):
 
 
 def current_quote(symbol, settings, today=None):
-    """(cours, date de seance) du dernier cours connu du titre. Si ce cours
-    est trop ancien, relit d'abord les cours du jour (AUTO_REFRESH_QUOTES) ;
-    ServiceUnavailableError s'il l'est toujours."""
+    """(cours, date de seance) du dernier cours connu du titre. Si une
+    seance plus recente existe, relit d'abord les cours du jour
+    (AUTO_REFRESH_QUOTES) ; ServiceUnavailableError si le cours reste trop
+    ancien (MAX_QUOTE_AGE_DAYS)."""
+
+    from api.services import quotes_feed, sika_feed
 
     today = today or date.today()
 
@@ -122,9 +125,14 @@ def current_quote(symbol, settings, today=None):
 
     missing = []
 
-    if _is_stale(day, today) and app_settings.AUTO_REFRESH_QUOTES:
+    # Flux d'un prestataire : relu seulement si le cours est trop ancien (il
+    # est livre le soir). Sika Finance suit la seance en cours : relu des
+    # qu'il manque la derniere seance, meme si le cours date de la veille.
+    outdated = _is_stale(day, today) or (
+        not quotes_feed.QUOTES_FEED_URL and day < sika_feed.session_date()
+    )
 
-        from api.services import quotes_feed, sika_feed
+    if outdated and app_settings.AUTO_REFRESH_QUOTES:
 
         try:
             if quotes_feed.QUOTES_FEED_URL:

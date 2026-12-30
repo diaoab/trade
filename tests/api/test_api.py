@@ -1471,6 +1471,52 @@ def test_no_variation_across_a_gap_in_quotes(client, tmp_path):
     market_service.results_cache.clear()
 
 
+def test_signal_hidden_while_history_is_incomplete(client, tmp_path):
+
+    from api.services import market_service
+
+    path = tmp_path / "TEST.xlsx"
+    full = pd.read_excel(path)
+
+    # Trou de deux mois juste avant les cinq dernieres seances.
+    dates = pd.to_datetime(full["Date"])
+    broken = full.copy()
+    broken["Date"] = dates.where(dates.index >= len(full) - 5, dates - pd.Timedelta(days=60))
+    broken.to_excel(path, index=False)
+    market_service.results_cache.clear()
+
+    headers = _signup(client)
+
+    entry = _data(client.get(f"{V1}/market", headers=headers))[0]
+
+    assert entry["decision"] is None and entry["score"] is None
+    assert entry["incomplete"]["sessions_left"] > 0
+
+    for url, auth in ((f"{V1}/structures/TEST/analysis", headers), (f"{V1}/demo/structures/TEST/analysis", {})):
+        body = _data(client.get(url, headers=auth))
+        assert body["result"]["decision"] is None and body["ml"]["probability_up"] is None
+        assert body["incomplete"]["from"] < body["incomplete"]["to"]
+        assert body["close"] and body["chart"]["Close"]
+        assert not any(word in " ".join(body["narration"]) for word in ("achat", "vente", "conserver"))
+
+    assert [a for a in _data(client.get(f"{V1}/alerts", headers=headers))["alerts"] if a["kind"] == "signal"] == []
+
+    # L'assistant refuse, sans decompter de question.
+    asked = client.post(
+        f"{V1}/structures/TEST/assistant", headers=headers,
+        json={"messages": [{"role": "user", "content": "Dois-je acheter ?"}]}
+    )
+    assert asked.status_code == 422 and "Historique incomplet" in asked.json()["message"]
+    assert _data(client.get(f"{V1}/account/me", headers=headers))["assistant"]["used"] == 0
+
+    # Cours manquants importes : le signal revient seul.
+    full.to_excel(path, index=False)
+    market_service.results_cache.clear()
+
+    entry = _data(client.get(f"{V1}/market", headers=headers))[0]
+    assert entry["incomplete"] is None and entry["decision"] in ("ACHETER", "CONSERVER", "VENDRE")
+
+
 def test_purchase_of_stock_absent_from_sika_explains_why(client, monkeypatch):
 
     from api.services import sika_feed
@@ -1485,6 +1531,36 @@ def test_purchase_of_stock_absent_from_sika_explains_why(client, monkeypatch):
 
     assert refused.status_code == 503
     assert "pas coté sur Sika Finance" in refused.json()["message"]
+
+
+def test_purchase_uses_todays_quote_even_when_yesterdays_is_known(client, monkeypatch):
+
+    from api.services import portfolio_service, sika_feed
+
+    monkeypatch.setattr(settings, "MAX_QUOTE_AGE_DAYS", 5)
+    monkeypatch.setattr(settings, "AUTO_REFRESH_QUOTES", True)
+    monkeypatch.setattr(sika_feed, "fetch", lambda client=None: SIKA_PAGE.encode())
+
+    session = {"day": pd.Timestamp("2026-11-17")}
+    monkeypatch.setattr(sika_feed, "session_date", lambda now=None: session["day"])
+
+    try:
+        sika_feed.refresh(force=True)
+        sika_feed._last.update(at=0.0, report=None)
+
+        # Le lendemain, le cours de la veille (1015) n'est plus le cours actuel.
+        session["day"] = pd.Timestamp("2026-11-18")
+        page = SIKA_PAGE.replace("1&nbsp;015", "1&nbsp;018")
+        assert page != SIKA_PAGE
+        monkeypatch.setattr(sika_feed, "fetch", lambda client=None: page.encode())
+
+        price, day = portfolio_service.current_quote(
+            "TEST", {"adjust_dividends": True}, today=date(2026, 11, 18)
+        )
+
+        assert price == 1018 and day == pd.Timestamp("2026-11-18")
+    finally:
+        sika_feed._last.update(at=0.0, report=None)
 
 
 def test_sika_alias_links_a_stock_named_differently(client):

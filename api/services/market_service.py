@@ -29,7 +29,7 @@ from core.engine.analysis import (
     next_dividend_cutoff,
     session_changes
 )
-from core.engine.indicators import calculate_indicators
+from core.engine.indicators import MM_LONG, calculate_indicators
 from core.engine.narration import build_narration
 from core.engine.predictor import load_model_metadata
 
@@ -176,6 +176,43 @@ def is_gap(previous_date, date):
         return False
 
     return (pd.Timestamp(date) - pd.Timestamp(previous_date)).days > MAX_SESSION_GAP_DAYS
+
+
+class IncompleteHistoryError(ValueError):
+    """Trou de cours trop recent : aucun signal fiable n'est calculable."""
+
+
+def incomplete_history(prepared):
+    """Trou de cours qui fausse encore les indicateurs, {"from", "to",
+    "sessions_left"}, ou None. Le signal est masque tant qu'il ne s'est pas
+    tenu, depuis le trou, assez de seances pour la plus longue moyenne
+    mobile et les seances relues par les alertes ; il revient aussi des que
+    les cours manquants sont importes."""
+
+    if "Date" not in prepared.columns:
+        return None
+
+    needed = MM_LONG + HISTORY_SESSIONS
+
+    dates = [pd.Timestamp(date) for date in prepared["Date"].tail(needed + 1)]
+
+    for index in range(len(dates) - 1, 0, -1):
+        if is_gap(dates[index - 1], dates[index]):
+            return {
+                "from": dates[index - 1],
+                "to": dates[index],
+                "sessions_left": needed - (len(dates) - index) + 1
+            }
+
+    return None
+
+
+def _incomplete_message(gap):
+
+    return (
+        f"Historique incomplet : il manque les cours entre le {gap['from'].strftime('%d/%m/%Y')} "
+        f"et le {gap['to'].strftime('%d/%m/%Y')}. Aucun signal n'est calculé en attendant."
+    )
 
 
 def _quote(prepared):
@@ -353,6 +390,8 @@ def _market_overview(preferences):
             "score": None,
             "confidence": None,
             "changes": [],
+            # Trou de cours recent : pas de signal (cf. incomplete_history).
+            "incomplete": incomplete_history(prepared),
             "dividend": next_dividend_cutoff(
                 structure["dividends"],
                 quote["date"]
@@ -399,7 +438,8 @@ HISTORY_SESSIONS = 11
 def decision_history(symbol, preferences):
     """Signal stabilise des HISTORY_SESSIONS dernieres seances d'un titre
     (cf. core.engine.stability) : [(seance, resultat, resultat ML, poids)],
-    de la plus ancienne a la plus recente ; [] si rien n'est calculable.
+    de la plus ancienne a la plus recente ; [] si rien n'est calculable ou
+    si l'historique est incomplet (cf. incomplete_history).
     Source unique du signal : Marche, Analyse et alertes concordent."""
 
     return results_cache.get_or_compute(
@@ -418,6 +458,9 @@ def _decision_history(symbol, preferences):
     try:
         prepared = load_prepared(symbol, settings["adjust_dividends"])
     except (FileNotFoundError, ValueError):
+        return []
+
+    if incomplete_history(prepared):
         return []
 
     return analyse_history(
@@ -450,6 +493,11 @@ def analyse_raw(symbol, preferences):
         raise ValueError(
             "Aucun indicateur sélectionné dans les réglages."
         )
+
+    gap = incomplete_history(prepared)
+
+    if gap:
+        raise IncompleteHistoryError(_incomplete_message(gap))
 
     model_metadata = load_model_metadata()
 
@@ -487,9 +535,68 @@ def analyse_structure(symbol, preferences, key=None):
     )
 
 
+def _analyse_incomplete(symbol, preferences):
+    """Analyse sans signal : cours, graphique et dividende seulement."""
+
+    settings = user_settings(preferences)
+
+    structure = market_data.get_structures()[symbol]
+
+    prepared = load_prepared(symbol, settings["adjust_dividends"])
+
+    gap = incomplete_history(prepared)
+
+    quote = _quote(prepared)
+
+    return to_json({
+        "symbol": symbol,
+        "name": structure["name"],
+        **quote,
+        "session_date": quote["date"],
+        "incomplete": gap,
+        "result": {
+            "decision": None,
+            "score": None,
+            "confidence": None,
+            "technical_score": None,
+            "ml_score": None,
+            "risk_score": None,
+            "positive": 0,
+            "negative": 0,
+            "neutral": 0,
+            "reasons": [],
+            "details": [],
+            "liquidity_warnings": []
+        },
+        "ml": {"probability_up": None, "counted": False, "horizon_days": None},
+        "dividend": next_dividend_cutoff(structure["dividends"], quote["date"]),
+        "narration": [_incomplete_message(gap)],
+        "chart": _chart(prepared),
+        "indicators": settings["selected_parameters"],
+        "round_trip_fee": settings["round_trip_fee"]
+    })
+
+
+def _chart(prepared):
+
+    chart = prepared.tail(CHART_SESSIONS)
+
+    return {
+        "dates": list(chart["Date"]) if "Date" in chart.columns else [],
+        **{
+            column: list(chart[column])
+            for column in CHART_COLUMNS
+            if column in chart.columns
+        }
+    }
+
+
 def _analyse_structure(symbol, preferences):
 
-    raw = analyse_raw(symbol, preferences)
+    try:
+        raw = analyse_raw(symbol, preferences)
+    except IncompleteHistoryError:
+        return _analyse_incomplete(symbol, preferences)
 
     structure = raw["structure"]
     result = raw["result"]
@@ -500,13 +607,12 @@ def _analyse_structure(symbol, preferences):
     dividend = raw["dividend"]
     quote = raw["quote"]
 
-    chart = raw["prepared"].tail(CHART_SESSIONS)
-
     return to_json({
         "symbol": symbol,
         "name": structure["name"],
         **quote,
         "session_date": session_date,
+        "incomplete": None,
         "result": {
             key: value
             for key, value in result.items()
@@ -532,16 +638,7 @@ def _analyse_structure(symbol, preferences):
             result,
             dividend
         ),
-        "chart": {
-            "dates": (
-                list(chart["Date"]) if "Date" in chart.columns else []
-            ),
-            **{
-                column: list(chart[column])
-                for column in CHART_COLUMNS
-                if column in chart.columns
-            }
-        },
+        "chart": _chart(raw["prepared"]),
         "indicators": raw["settings"]["selected_parameters"],
         # Frais d'un aller-retour (%), pour le simulateur d'achat de l'app.
         "round_trip_fee": raw["settings"]["round_trip_fee"]
