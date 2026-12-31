@@ -7,6 +7,9 @@ valorise au cours de la cote (cf. board_service), sans dividendes, que
 l'application ne connait pas pour lui.
 
 Une vente retire tout ou partie d'une ligne et fige son resultat.
+
+Liquidites : un achat du jour les debite, une vente les credite ; un titre
+deja detenu n'y touche pas (cf. cash_balance).
 """
 
 import logging
@@ -19,8 +22,9 @@ from core.engine.portfolio import value_position
 
 from api.config import settings as app_settings
 from api.errors.app_error import NotFoundError, PlanLimitError, ServiceUnavailableError, ValidationError
-from api.models import Position, Sale
-from api.services import board_service, market_service
+from api.models import CashMovement, Portfolio, Position, Sale
+from api.services import board_service, market_service, portfolio_summary
+from api.services.sectors import sector_of
 from api.utils.format_user import plan_limits
 
 
@@ -31,6 +35,13 @@ BRVM_OPENING = date(1998, 9, 16)
 
 # Quantites en nombres flottants : tolerance pour "tout vendre".
 EPSILON = 1e-9
+
+# Montants : tolerance d'un centime pour "tout retirer".
+CASH_EPSILON = 0.01
+
+DEFAULT_NAME = "Mon portefeuille"
+
+MAX_PORTFOLIOS = 5
 
 
 def require_structure(symbol):
@@ -90,6 +101,7 @@ def _position_out(position, settings, structures):
         "symbol": board_service.canonical(position.symbol) or position.symbol,
         "name": position.symbol,
         "ticker": None,
+        "sector": None,
         "quantity": position.quantity,
         "buy_price": position.buy_price,
         "buy_date": position.buy_date.isoformat(),
@@ -112,6 +124,8 @@ def _position_out(position, settings, structures):
     out["name"] = quote["name"]
 
     out["ticker"] = quote["ticker"]
+
+    out["sector"] = sector_of(quote["ticker"])
 
     out["analysed"] = quote["analysed"]
 
@@ -255,15 +269,54 @@ def current_quote(symbol, settings, today=None):
     return price, day
 
 
-def portfolio(user):
+def _settings(user, folio):
+    """Reglages du compte, avec les frais propres au portefeuille."""
 
     settings = market_service.user_settings(user.preferences)
+
+    if folio.round_trip_fee is not None:
+        settings["round_trip_fee"] = folio.round_trip_fee
+
+    return settings
+
+
+def resolve(db, user, portfolio_id=None):
+    """Portefeuille demande, ou le premier du compte (cree au besoin)."""
+
+    if portfolio_id is not None:
+
+        folio = next((p for p in user.portfolios if p.id == portfolio_id), None)
+
+        if folio is None:
+            raise NotFoundError("Portefeuille introuvable.")
+
+        return folio
+
+    if not user.portfolios:
+
+        # Verrou : deux premieres lectures simultanees n'en creent qu'un.
+        _lock(db, user)
+
+        if not user.portfolios:
+            db.add(Portfolio(user_id=user.id, name=DEFAULT_NAME))
+
+        db.commit()
+        db.refresh(user)
+
+    return user.portfolios[0]
+
+
+def portfolio(db, user, portfolio_id=None, today=None):
+
+    folio = resolve(db, user, portfolio_id)
+
+    settings = _settings(user, folio)
 
     structures = market_data.get_structures()
 
     positions = [
         _position_out(position, settings, structures)
-        for position in user.positions
+        for position in folio.positions
     ]
 
     valued = [p["valuation"] for p in positions if p["valuation"]]
@@ -286,11 +339,224 @@ def portfolio(user):
 
     totals["day"] = _day_total(positions)
 
-    sales = [_sale_out(sale) for sale in user.sales]
+    sales = [_sale_out(sale) for sale in folio.sales]
 
     totals["realized"] = sum(sale["net"] for sale in sales)
 
-    return market_service.to_json({"positions": positions, "sales": sales, "totals": totals})
+    balance = cash_balance(folio, positions)
+
+    # Une position sans cours compte a son prix d'achat : l'argent sorti des
+    # liquidites pour la payer ne disparait pas de la valeur totale.
+    unvalued = sum(p["quantity"] * p["buy_price"] for p in positions if not p["valuation"])
+
+    totals["invested"] = totals["value"] + unvalued
+
+    totals["total_value"] = totals["invested"] + balance
+
+    today = today or date.today()
+
+    lots = _lots(folio, positions, sales, structures, today)
+
+    return market_service.to_json({
+        "id": folio.id,
+        "name": folio.name,
+        "notes": folio.notes,
+        "round_trip_fee": settings["round_trip_fee"],
+        "portfolios": [{"id": p.id, "name": p.name} for p in user.portfolios],
+        "positions": positions,
+        "sales": sales,
+        "cash": {
+            "balance": balance,
+            "movements": [
+                {"id": m.id, "kind": m.kind, "amount": m.amount, "date": m.day.isoformat()}
+                for m in folio.cash_movements
+            ]
+        },
+        "totals": totals,
+        "summary": portfolio_summary.summarize(
+            folio.cash_movements,
+            lots,
+            lambda symbol: _year_start_price(symbol, date(today.year, 1, 1), settings, structures),
+            today
+        ),
+        "history": portfolio_summary.history(folio.cash_movements, lots)
+    })
+
+
+def _year_start_price(symbol, start, settings, structures):
+
+    stock = board_service.find(symbol)
+
+    symbol = stock["symbol"] if stock else symbol
+
+    prepared = None
+
+    if symbol in structures:
+        try:
+            prepared = market_service.load_prepared(symbol, settings["adjust_dividends"])
+        except (FileNotFoundError, ValueError):
+            pass
+
+    return portfolio_summary.year_start_price(symbol, start, structures, stock, prepared)
+
+
+def _lots(folio, positions, sales, structures, today):
+    """Lignes detenues et ventes sous une meme forme (cf.
+    portfolio_summary.summarize). Une position sans cours vaut son prix
+    d'achat, sans gain."""
+
+    def lot(row, out, value, end_date, dividends, fees, net, sold):
+
+        structure = structures.get(out["symbol"])
+
+        return {
+            "symbol": row.symbol, "name": out["name"], "quantity": row.quantity, "buy_price": row.buy_price,
+            "buy_date": row.buy_date, "end_date": end_date, "value": value, "dividends": dividends, "fees": fees,
+            "net": net, "sold": sold, "funded": row.cash_funded, "credited": sold and row.cash_credited,
+            "dividend_list": structure["dividends"] if structure else []
+        }
+
+    lots = []
+
+    for position, out in zip(folio.positions, positions):
+
+        v = out["valuation"] or {
+            "value": position.quantity * position.buy_price, "dividends": 0, "fees": 0, "net": 0
+        }
+
+        # Dividendes comptes jusqu'a la derniere seance, comme la valeur.
+        end = date.fromisoformat(out["last_date"]) if out["valuation"] else today
+
+        lots.append(lot(position, out, v["value"], max(end, position.buy_date), v["dividends"], v["fees"], v["net"], False))
+
+    for sale, out in zip(folio.sales, sales):
+        lots.append(lot(
+            sale, out, sale.quantity * sale.sell_price, sale.sell_date, sale.dividends, sale.fees, out["net"], True
+        ))
+
+    return lots
+
+
+def cash_balance(folio, positions):
+    """Liquidites disponibles, recalculees a chaque lecture.
+
+    positions : lignes de _position_out, dans l'ordre de folio.positions.
+
+      versements - retraits
+      - cout des achats payes en liquidites (lignes detenues et vendues)
+      + dividendes percus sur ces achats
+      + produit des ventes, frais deduits
+
+    Les dividendes d'un titre deja detenu n'y entrent pas : ils ont ete
+    encaisses hors de l'application."""
+
+    balance = sum(
+        -movement.amount if movement.kind == "withdrawal" else movement.amount
+        for movement in folio.cash_movements
+    )
+
+    for position, out in zip(folio.positions, positions):
+
+        if position.cash_funded:
+            balance -= position.quantity * position.buy_price
+            balance += out["valuation"]["dividends"] if out["valuation"] else 0
+
+    for sale in folio.sales:
+
+        if sale.cash_funded:
+            balance += sale.dividends - sale.quantity * sale.buy_price
+
+        if sale.cash_credited:
+            balance += sale.quantity * sale.sell_price - sale.fees
+
+    return balance
+
+
+def _available_cash(user, folio):
+
+    settings = _settings(user, folio)
+
+    structures = market_data.get_structures()
+
+    return cash_balance(folio, [_position_out(p, settings, structures) for p in folio.positions])
+
+
+def _lock(db, user, folio=None):
+    """Verrou (PostgreSQL) et relecture du compte : deux operations
+    simultanees ne depensent pas deux fois les memes liquidites."""
+
+    db.refresh(user, with_for_update=True)
+
+    if folio is not None:
+        db.refresh(folio)
+
+
+def _saved(db, user, folio, today=None):
+    """Enregistre et rend le portefeuille a jour."""
+
+    db.commit()
+    db.refresh(user)
+    db.refresh(folio)
+
+    return portfolio(db, user, folio.id, today)
+
+
+def _money(amount):
+    return f"{amount:,.0f}".replace(",", " ") + " FCFA"
+
+
+def add_cash(db, user, kind, amount, day, today=None, portfolio_id=None):
+    """Enregistre un versement ("deposit") ou un retrait ("withdrawal"). Le
+    premier versement est le capital de depart."""
+
+    if day > (today or date.today()):
+        raise ValidationError("La date du mouvement ne peut pas être dans le futur.")
+
+    if day < BRVM_OPENING:
+        raise ValidationError("La BRVM n'existait pas à cette date (ouverture le 16/09/1998).")
+
+    folio = resolve(db, user, portfolio_id)
+
+    _lock(db, user, folio)
+
+    if kind == "withdrawal":
+
+        available = _available_cash(user, folio)
+
+        if amount > available + CASH_EPSILON:
+            raise ValidationError(f"Tu ne disposes que de {_money(max(available, 0))} de liquidités.")
+
+    elif not any(m.kind in ("initial", "deposit") for m in folio.cash_movements):
+        kind = "initial"
+
+    db.add(CashMovement(user_id=user.id, portfolio_id=folio.id, kind=kind, amount=amount, day=day))
+
+    return _saved(db, user, folio)
+
+
+def delete_cash(db, user, movement_id):
+    """Annule un mouvement saisi par erreur ; refuse si l'argent verse a
+    deja ete depense."""
+
+    movement = db.get(CashMovement, movement_id)
+
+    if movement is None or movement.user_id != user.id:
+        raise NotFoundError("Mouvement introuvable.")
+
+    folio = resolve(db, user, movement.portfolio_id)
+
+    _lock(db, user, folio)
+
+    # Annule entre-temps par une requete simultanee.
+    if movement not in folio.cash_movements:
+        raise NotFoundError("Mouvement introuvable.")
+
+    if movement.kind != "withdrawal" and movement.amount > _available_cash(user, folio) + CASH_EPSILON:
+        raise ValidationError("Ce versement a déjà servi à des achats ou à des retraits : il ne peut plus être annulé.")
+
+    db.delete(movement)
+
+    return _saved(db, user, folio)
 
 
 def _day_total(positions):
@@ -334,7 +600,7 @@ def _own_purchase(values, today):
     return price, day
 
 
-def add_position(db, user, values, today=None):
+def add_position(db, user, values, today=None, portfolio_id=None):
     """Ajoute values["quantity"] actions de values["symbol"] : titre deja
     detenu (values["owned"], prix et date saisis) ou achat du jour au cours
     actuel (buy_price et buy_date recus sont alors ignores)."""
@@ -346,6 +612,9 @@ def add_position(db, user, values, today=None):
     if symbol is None:
         raise NotFoundError(f"Titre inconnu : {values['symbol']}")
 
+    folio = resolve(db, user, portfolio_id)
+
+    # Limite de l'offre : tous portefeuilles confondus.
     limit = plan_limits(user)["positions"]
 
     if limit is not None and len(user.positions) >= limit:
@@ -354,26 +623,34 @@ def add_position(db, user, values, today=None):
             "Passe à l'offre Pro pour en ajouter davantage."
         )
 
-    settings = market_service.user_settings(user.preferences)
+    settings = _settings(user, folio)
 
     if values.get("owned"):
         price, day = _own_purchase(values, today)
     else:
         price, day = current_quote(symbol, settings, today)[0], today
 
+        _lock(db, user, folio)
+
+        cost, available = values["quantity"] * price, _available_cash(user, folio)
+
+        if cost > available + CASH_EPSILON:
+            raise ValidationError(
+                f"Liquidités insuffisantes : cet achat coûte {_money(cost)} et tu disposes de "
+                f"{_money(max(available, 0))}. Enregistre d'abord un versement."
+            )
+
     db.add(Position(
         user_id=user.id,
+        portfolio_id=folio.id,
         symbol=symbol,
         quantity=values["quantity"],
         buy_price=price,
-        buy_date=day
+        buy_date=day,
+        cash_funded=not values.get("owned")
     ))
 
-    db.commit()
-
-    db.refresh(user)
-
-    return portfolio(user)
+    return _saved(db, user, folio)
 
 
 def delete_position(db, user, position_id):
@@ -383,18 +660,18 @@ def delete_position(db, user, position_id):
     if position is None or position.user_id != user.id:
         raise NotFoundError("Position introuvable.")
 
+    folio = resolve(db, user, position.portfolio_id)
+
     db.delete(position)
 
-    db.commit()
-
-    db.refresh(user)
-
-    return portfolio(user)
+    return _saved(db, user, folio)
 
 
 def sell(db, user, position_id, quantity, price, day, today=None):
     """Vend quantity actions d'une position ; la ligne disparait quand il
     n'en reste plus."""
+
+    _lock(db, user)
 
     # Verrou (PostgreSQL) : deux ventes simultanees ne vendent pas deux fois
     # les memes actions.
@@ -412,7 +689,9 @@ def sell(db, user, position_id, quantity, price, day, today=None):
     if day < position.buy_date:
         raise ValidationError(f"La vente ne peut pas précéder l'achat ({position.buy_date.strftime('%d/%m/%Y')}).")
 
-    settings = market_service.user_settings(user.preferences)
+    folio = resolve(db, user, position.portfolio_id)
+
+    settings = _settings(user, folio)
 
     quote = _last_quote(position.symbol, settings, market_data.get_structures())
 
@@ -426,6 +705,7 @@ def sell(db, user, position_id, quantity, price, day, today=None):
 
     db.add(Sale(
         user_id=user.id,
+        portfolio_id=folio.id,
         symbol=position.symbol,
         quantity=quantity,
         buy_price=position.buy_price,
@@ -433,7 +713,9 @@ def sell(db, user, position_id, quantity, price, day, today=None):
         sell_price=price,
         sell_date=day,
         dividends=result["dividends"],
-        fees=result["fees"]
+        fees=result["fees"],
+        cash_funded=position.cash_funded,
+        cash_credited=True
     ))
 
     if position.quantity - quantity <= EPSILON:
@@ -441,25 +723,38 @@ def sell(db, user, position_id, quantity, price, day, today=None):
     else:
         position.quantity -= quantity
 
-    db.commit()
-
-    db.refresh(user)
-
-    return portfolio(user)
+    return _saved(db, user, folio)
 
 
 def cancel_sale(db, user, sale_id):
     """Annule une vente saisie par erreur : les actions reviennent dans leur
-    ligne d'origine, ou dans une nouvelle si elle a disparu."""
+    ligne d'origine, ou dans une nouvelle si elle a disparu, et le produit
+    de la vente quitte les liquidites (refuse s'il est deja depense)."""
+
+    _lock(db, user)
 
     sale = db.get(Sale, sale_id, with_for_update=True, populate_existing=True)
 
     if sale is None or sale.user_id != user.id:
         raise NotFoundError("Vente introuvable.")
 
+    folio = resolve(db, user, sale.portfolio_id)
+
+    db.refresh(folio)
+
+    if sale.cash_credited:
+
+        proceeds = sale.quantity * sale.sell_price - sale.fees
+
+        if proceeds > _available_cash(user, folio) + CASH_EPSILON:
+            raise ValidationError(
+                "L'argent de cette vente a déjà servi à des achats ou à des retraits : elle ne peut plus être annulée."
+            )
+
     origin = next((
-        position for position in user.positions
-        if (position.symbol, position.buy_price, position.buy_date) == (sale.symbol, sale.buy_price, sale.buy_date)
+        position for position in folio.positions
+        if (position.symbol, position.buy_price, position.buy_date, position.cash_funded)
+        == (sale.symbol, sale.buy_price, sale.buy_date, sale.cash_funded)
     ), None)
 
     if origin:
@@ -467,16 +762,82 @@ def cancel_sale(db, user, sale_id):
     else:
         db.add(Position(
             user_id=user.id,
+            portfolio_id=folio.id,
             symbol=sale.symbol,
             quantity=sale.quantity,
             buy_price=sale.buy_price,
-            buy_date=sale.buy_date
+            buy_date=sale.buy_date,
+            cash_funded=sale.cash_funded
         ))
 
     db.delete(sale)
+
+    return _saved(db, user, folio)
+
+
+def create_portfolio(db, user, name, capital=None, fee=None, today=None):
+
+    _lock(db, user)
+
+    if len(user.portfolios) >= MAX_PORTFOLIOS:
+        raise ValidationError(f"Tu peux tenir {MAX_PORTFOLIOS} portefeuilles au plus.")
+
+    folio = Portfolio(user_id=user.id, name=_name(name), round_trip_fee=fee)
+
+    db.add(folio)
+    db.flush()
+
+    if capital:
+        db.add(CashMovement(
+            user_id=user.id, portfolio_id=folio.id, kind="initial", amount=capital, day=today or date.today()
+        ))
+
+    return _saved(db, user, folio)
+
+
+def update_portfolio(db, user, portfolio_id, changes):
+    """changes : name, notes, round_trip_fee ; un champ absent n'est pas
+    touche. Les ventes deja enregistrees gardent leurs frais."""
+
+    folio = resolve(db, user, portfolio_id)
+
+    if changes.get("name") is not None:
+        folio.name = _name(changes["name"])
+
+    if changes.get("notes") is not None:
+        folio.notes = changes["notes"]
+
+    if "round_trip_fee" in changes:
+        folio.round_trip_fee = changes["round_trip_fee"]
+
+    return _saved(db, user, folio)
+
+
+def delete_portfolio(db, user, portfolio_id):
+    """Supprime un portefeuille et tout son contenu ; rend le premier de
+    ceux qui restent."""
+
+    _lock(db, user)
+
+    folio = resolve(db, user, portfolio_id)
+
+    if len(user.portfolios) == 1:
+        raise ValidationError("C'est ton seul portefeuille : il ne peut pas être supprimé.")
+
+    db.delete(folio)
 
     db.commit()
 
     db.refresh(user)
 
-    return portfolio(user)
+    return portfolio(db, user)
+
+
+def _name(value):
+
+    value = value.strip()
+
+    if not value:
+        raise ValidationError("Donne un nom à ce portefeuille.")
+
+    return value

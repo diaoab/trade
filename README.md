@@ -231,8 +231,11 @@ Toutes les réponses JSON ont la même forme :
 | `GET /market/board` (et `/demo/market/board` sans compte) | Toute la cote de la BRVM : cours, variations, indices |
 | `GET /market`, `GET /structures`, `GET /structures/{symbol}/analysis` | Vue du marché, liste des titres, analyse détaillée |
 | `POST /structures/{symbol}/assistant` | Question à l'assistant (quota quotidien selon l'offre) |
+| `POST /assistant/stream` | Question générale au bot (marché, notions, application), même quota |
 | `GET /portfolio`, `POST /portfolio/positions`, `DELETE /portfolio/positions/{id}` | Portefeuille |
 | `POST /portfolio/positions/{id}/sale`, `DELETE /portfolio/sales/{id}` | Vendre tout ou partie d'une ligne, annuler une vente |
+| `POST /portfolios`, `PATCH/DELETE /portfolios/{id}` | Portefeuilles du compte (5 au plus) : nom, frais, notes. `GET /portfolio`, `POST /portfolio/positions` et `POST /portfolio/cash` acceptent `?portfolio_id=` (par défaut : le premier) |
+| `POST /portfolio/cash`, `DELETE /portfolio/cash/{id}` | Verser ou retirer des liquidités, annuler un mouvement |
 | `GET /billing/offer`, `POST /billing/checkout`, `POST /billing/confirm` | Offre Pro et paiement PayDunya |
 | `GET /billing/return`, `POST /billing/ipn` | Retour du client et notification PayDunya |
 | `GET /admin/stats` | Indicateurs du tableau de bord du back-office |

@@ -1,7 +1,7 @@
 """Corps de requete du portefeuille."""
 
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -27,3 +27,25 @@ class SaleIn(BaseModel):
     quantity: float = Field(gt=0, allow_inf_nan=False)
     price: float = Field(gt=0, allow_inf_nan=False)
     date: date
+
+
+class CashIn(BaseModel):
+    """Versement ou retrait de liquidites."""
+
+    kind: Literal["deposit", "withdrawal"]
+    amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    date: date
+
+
+class PortfolioIn(BaseModel):
+    """Nouveau portefeuille ; capital : premier versement, facultatif."""
+
+    name: str = Field(min_length=1, max_length=60)
+    capital: Optional[float] = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
+    round_trip_fee: Optional[float] = Field(default=None, ge=0, le=20, allow_inf_nan=False)
+
+
+class PortfolioUpdateIn(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    notes: Optional[str] = Field(default=None, max_length=10_000)
+    round_trip_fee: Optional[float] = Field(default=None, ge=0, le=20, allow_inf_nan=False)

@@ -1,6 +1,6 @@
 from datetime import date
 
-from sqlalchemy import Date, Float, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Date, Float, ForeignKey, Integer, String, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api.models.base import Base
@@ -20,6 +20,11 @@ class Sale(Base):
         index=True
     )
 
+    portfolio_id: Mapped[int] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="CASCADE"),
+        index=True
+    )
+
     symbol: Mapped[str] = mapped_column(String(50))
 
     quantity: Mapped[float] = mapped_column(Float)
@@ -35,5 +40,12 @@ class Sale(Base):
     dividends: Mapped[float] = mapped_column(Float)
 
     fees: Mapped[float] = mapped_column(Float)
+
+    # Repris de la position vendue (cf. Position.cash_funded).
+    cash_funded: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
+    # Produit verse dans les liquidites ; false pour les ventes enregistrees
+    # avant qu'elles existent.
+    cash_credited: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     user: Mapped["User"] = relationship(back_populates="sales")

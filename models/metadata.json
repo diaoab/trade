@@ -1,5 +1,5 @@
 {
-  "trained_at": "2026-09-30T21:00:37.644504+00:00",
+  "trained_at": "2026-11-17T23:02:33.038550+00:00",
   "model": "Random Forest",
   "target_horizon_days": 60,
   "target_method": "tercile",

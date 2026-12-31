@@ -93,6 +93,10 @@ def _signup(client, email="a@example.com"):
     return {"Authorization": f"Bearer {_register(client, email)['token']}"}
 
 
+def _deposit(client, headers, amount=1_000_000, day="2025-01-02", kind="deposit"):
+    return client.post(f"{V1}/portfolio/cash", headers=headers, json={"kind": kind, "amount": amount, "date": day})
+
+
 def _data(response):
 
     body = response.json()
@@ -388,6 +392,8 @@ def test_portfolio_is_private_to_each_user(client):
     alice = _signup(client, "alice@example.com")
     bob = _signup(client, "bob@example.com")
 
+    _deposit(client, alice)
+
     added = _data(client.post(
         f"{V1}/portfolio/positions",
         headers=alice,
@@ -460,6 +466,8 @@ def test_free_plan_limits(client, monkeypatch):
     me = _data(client.get(f"{V1}/account/me", headers=headers))
 
     assert me["limits"] == {"positions": 2, "favorites": 0}
+
+    _deposit(client, headers)
 
     for _ in range(2):
         assert client.post(f"{V1}/portfolio/positions", headers=headers, json={"symbol": "TEST", "quantity": 1}).status_code == 201
@@ -1455,6 +1463,8 @@ def test_sika_page_updates_followed_stocks_only(client, monkeypatch):
 
     user = db.query(User).one()
 
+    portfolio_service.add_cash(db, user, "deposit", 5000, dt.date(2026, 11, 18), today=dt.date(2026, 11, 18))
+
     added = portfolio_service.add_position(db, user, {"symbol": "TEST", "quantity": 2}, today=dt.date(2026, 11, 18))
 
     position = added["positions"][0]
@@ -1805,3 +1815,326 @@ def test_sell_part_then_all_then_cancel(client):
     # Un compte avec des ventes se supprime entierement.
     _data(client.post(f"{V1}/portfolio/positions/{body['positions'][0]['id']}/sale", headers=alice, json=sale))
     assert client.delete(f"{V1}/account/me", headers=alice).status_code == 200
+
+
+# =========================================================
+# LIQUIDITES
+# =========================================================
+
+def test_cash_deposit_withdrawal_and_cancel(client):
+
+    alice, bob = _signup(client, "alice@example.com"), _signup(client, "bob@example.com")
+
+    empty = _data(client.get(f"{V1}/portfolio", headers=alice))
+
+    assert empty["cash"]["balance"] == 0 and empty["cash"]["movements"] == []
+    assert empty["totals"]["total_value"] == 0
+
+    assert _deposit(client, alice, 9_000_000).status_code == 201
+    _deposit(client, alice, 500_000, "2025-02-03")
+    body = _data(_deposit(client, alice, 200_000, "2025-03-03", "withdrawal"))
+
+    cash, summary = body["cash"], body["summary"]["all"]
+
+    assert (summary["initial"], summary["deposits"], summary["withdrawals"]) == (9_000_000, 500_000, 200_000)
+    assert summary["net_deposits"] == cash["balance"] == body["totals"]["total_value"] == 9_300_000
+    assert [m["kind"] for m in cash["movements"]] == ["withdrawal", "deposit", "initial"]
+
+    # Solde de chacun ; mouvement d'un autre introuvable.
+    assert _data(client.get(f"{V1}/portfolio", headers=bob))["cash"]["balance"] == 0
+    url = f"{V1}/portfolio/cash/{cash['movements'][0]['id']}"
+    assert client.delete(url, headers=bob).status_code == 404
+    assert _data(client.delete(url, headers=alice))["cash"]["balance"] == 9_500_000
+
+    # Tout retirer passe, un franc de plus non.
+    assert _deposit(client, alice, 9_500_001, kind="withdrawal").status_code == 422
+    assert _data(_deposit(client, alice, 9_500_000, kind="withdrawal"))["cash"]["balance"] == 0
+
+    # Le versement deja retire ne s'annule plus.
+    assert client.delete(f"{V1}/portfolio/cash/{cash['movements'][2]['id']}", headers=alice).status_code == 422
+
+    assert client.delete(f"{V1}/account/me", headers=alice).status_code == 200
+
+
+@pytest.mark.parametrize("change", [
+    {"amount": 0}, {"amount": -5}, {"amount": 1e13}, {"kind": "initial"}, {"date": "2999-01-01"}, {"date": "1990-01-01"}
+])
+def test_cash_input_is_checked(client, change):
+
+    body = {"kind": "deposit", "amount": 1000, "date": "2025-01-02", **change}
+
+    assert client.post(f"{V1}/portfolio/cash", headers=_signup(client), json=body).status_code == 422
+
+
+def test_purchase_debits_and_sale_credits_cash(client):
+
+    headers = _signup(client)
+    buy = {"symbol": "TEST", "quantity": 10}
+
+    refused = client.post(f"{V1}/portfolio/positions", headers=headers, json=buy)
+    assert refused.status_code == 422 and "Liquidités insuffisantes" in refused.json()["message"]
+
+    _deposit(client, headers, 100_000)
+    body = _data(client.post(f"{V1}/portfolio/positions", headers=headers, json=buy))
+    position = body["positions"][0]
+    price = position["buy_price"]
+
+    # Acheter deplace l'argent, sans changer la valeur totale.
+    assert body["cash"]["balance"] == pytest.approx(100_000 - 10 * price)
+    assert body["totals"]["total_value"] == pytest.approx(100_000)
+
+    # Supprimer la ligne rend l'argent.
+    body = _data(client.delete(f"{V1}/portfolio/positions/{position['id']}", headers=headers))
+    assert body["cash"]["balance"] == pytest.approx(100_000)
+
+    position = _data(client.post(f"{V1}/portfolio/positions", headers=headers, json=buy))["positions"][0]
+    body = _data(client.post(
+        f"{V1}/portfolio/positions/{position['id']}/sale", headers=headers,
+        json={"quantity": 10, "price": price + 100, "date": date.today().isoformat()}
+    ))
+
+    # 1 000 de gain, moins 2 % de frais : tout le resultat est en liquidites.
+    gain = 1000 - 10 * price * 0.02
+    assert body["summary"]["all"]["gain"] == pytest.approx(gain)
+    assert body["cash"]["balance"] == body["totals"]["total_value"] == pytest.approx(100_000 + gain)
+    assert body["summary"]["all"]["fees"] == pytest.approx(10 * price * 0.02)
+
+    # Produit de la vente retire : elle ne s'annule plus, sauf argent rendu.
+    sale = f"{V1}/portfolio/sales/{body['sales'][0]['id']}"
+    out = _data(_deposit(client, headers, 100_000, kind="withdrawal"))["cash"]["movements"]
+    assert client.delete(sale, headers=headers).status_code == 422
+    withdrawal = next(m for m in out if m["kind"] == "withdrawal")
+    client.delete(f"{V1}/portfolio/cash/{withdrawal['id']}", headers=headers)
+    body = _data(client.delete(sale, headers=headers))
+    assert body["cash"]["balance"] == pytest.approx(100_000 - 10 * price) and body["positions"][0]["quantity"] == 10
+
+
+def test_owned_stock_leaves_cash_untouched_until_sold(client):
+
+    headers = _signup(client)
+
+    body = _data(client.post(f"{V1}/portfolio/positions", headers=headers, json={
+        "symbol": "TEST", "quantity": 10, "owned": True, "buy_price": 1000, "buy_date": "2025-02-03"
+    }))
+
+    assert body["cash"]["balance"] == 0
+    assert body["totals"]["total_value"] == pytest.approx(body["totals"]["value"])
+
+    body = _data(client.post(
+        f"{V1}/portfolio/positions/{body['positions'][0]['id']}/sale", headers=headers,
+        json={"quantity": 4, "price": 1200, "date": "2025-03-03"}
+    ))
+
+    assert body["cash"]["balance"] == pytest.approx(4800 - 80)
+
+
+def test_dividends_reach_cash_only_for_purchases_paid_with_it():
+
+    from types import SimpleNamespace as Row
+
+    from api.services.portfolio_service import cash_balance
+
+    def user(funded, credited=True):
+        return Row(
+            cash_movements=[Row(kind="initial", amount=10_000)],
+            positions=[Row(quantity=2, buy_price=1000, cash_funded=funded)],
+            sales=[Row(quantity=1, buy_price=1000, sell_price=1100, dividends=50, fees=20,
+                       cash_funded=funded, cash_credited=credited)]
+        )
+
+    held = [{"valuation": {"dividends": 100}}]
+
+    assert cash_balance(user(True), held) == 10_000 - 2000 + 100 + (50 - 1000) + (1100 - 20)
+    assert cash_balance(user(False), held) == 10_000 + 1100 - 20
+
+    # Vente enregistree avant l'arrivee des liquidites : aucun effet.
+    assert cash_balance(user(False, credited=False), held) == 10_000
+
+
+# =========================================================
+# PORTEFEUILLES, RESUME ET HISTORIQUE
+# =========================================================
+
+def test_several_portfolios_stay_separate(client):
+
+    alice, bob = _signup(client, "alice@example.com"), _signup(client, "bob@example.com")
+
+    first = _data(client.get(f"{V1}/portfolio", headers=alice))
+    assert [p["name"] for p in first["portfolios"]] == ["Mon portefeuille"]
+    _deposit(client, alice, 1000)
+
+    created = client.post(
+        f"{V1}/portfolios", headers=alice, json={"name": " Test ", "capital": 500_000, "round_trip_fee": 1}
+    )
+    assert created.status_code == 201
+    second = created.json()["data"]
+    assert (second["name"], second["cash"]["balance"], second["round_trip_fee"]) == ("Test", 500_000, 1)
+
+    query = f"?portfolio_id={second['id']}"
+    buy = {"symbol": "TEST", "quantity": 10}
+    body = _data(client.post(f"{V1}/portfolio/positions{query}", headers=alice, json=buy))
+    assert body["id"] == second["id"] and len(body["positions"]) == 1
+    client.post(f"{V1}/portfolio/cash{query}", headers=alice, json={"kind": "deposit", "amount": 7, "date": "2025-01-02"})
+
+    other = _data(client.get(f"{V1}/portfolio", headers=alice))
+    assert other["id"] == first["id"] and other["positions"] == [] and other["cash"]["balance"] == 1000
+
+    # Vente et annulation restent dans le portefeuille de la ligne.
+    position = body["positions"][0]
+    body = _data(client.post(
+        f"{V1}/portfolio/positions/{position['id']}/sale", headers=alice,
+        json={"quantity": 10, "price": position["buy_price"], "date": date.today().isoformat()}
+    ))
+    assert body["id"] == second["id"]
+    assert body["sales"][0]["fees"] == pytest.approx(10 * position["buy_price"] * 0.01)
+    body = _data(client.delete(f"{V1}/portfolio/sales/{body['sales'][0]['id']}", headers=alice))
+    assert body["id"] == second["id"] and len(body["positions"]) == 1
+
+    # Portefeuille d'un autre : introuvable partout.
+    url = f"{V1}/portfolios/{second['id']}"
+    assert client.get(f"{V1}/portfolio{query}", headers=bob).status_code == 404
+    assert client.post(f"{V1}/portfolio/positions{query}", headers=bob, json=buy).status_code == 404
+    assert client.patch(url, headers=bob, json={"notes": "x"}).status_code == 404
+    assert client.delete(url, headers=bob).status_code == 404
+
+    body = _data(client.patch(url, headers=alice, json={"notes": "À revoir", "round_trip_fee": None}))
+    assert (body["name"], body["notes"], body["round_trip_fee"]) == ("Test", "À revoir", 2)
+    assert client.patch(url, headers=alice, json={"name": "  "}).status_code == 422
+
+    assert _data(client.delete(url, headers=alice))["id"] == first["id"]
+    assert client.delete(f"{V1}/portfolios/{first['id']}", headers=alice).status_code == 422
+    assert client.delete(f"{V1}/account/me", headers=alice).status_code == 200
+
+
+def test_portfolio_count_is_limited(client):
+
+    headers = _signup(client)
+    client.get(f"{V1}/portfolio", headers=headers)
+
+    codes = [client.post(f"{V1}/portfolios", headers=headers, json={"name": "P"}).status_code for _ in range(5)]
+
+    assert codes == [201, 201, 201, 201, 422]
+
+
+def _lot(**changes):
+
+    return {
+        "symbol": "A", "name": "A", "quantity": 10, "buy_price": 100, "buy_date": date(2025, 7, 1),
+        "end_date": date(2026, 7, 2), "value": 1500, "dividends": 0, "fees": 20, "net": 480, "sold": False,
+        "funded": True, "credited": False, "dividend_list": [], **changes
+    }
+
+
+def _move(kind, amount, day):
+
+    from types import SimpleNamespace
+
+    return SimpleNamespace(kind=kind, amount=amount, day=day)
+
+
+def test_summary_separates_the_current_year():
+
+    from api.services.portfolio_summary import summarize
+
+    movements = [_move("initial", 1000, date(2025, 7, 1)), _move("deposit", 600, date(2026, 7, 2))]
+    today = date(2026, 7, 2)
+
+    out = summarize(movements, [_lot()], lambda symbol: 120, today)
+
+    assert out["all"]["gain"] == 480 and out["all"]["net_deposits"] == 1600
+    # 600 verses le dernier jour ne pesent rien dans le capital moyen.
+    assert out["all"]["tric"] == pytest.approx(48)
+
+    # Depuis le 1er janvier : 10 x (150 - 120), sur 1 200 de depart.
+    assert (out["year"]["gain"], out["year"]["fees"], out["year"]["net_deposits"]) == (300, 0, 600)
+    assert out["year"]["tric"] == pytest.approx(25)
+
+    # Cours de fin d'annee inconnu : pas de chiffre invente.
+    unknown = summarize(movements, [_lot()], lambda symbol: None, today)["year"]
+    assert unknown["gain"] is None and unknown["tric"] is None and unknown["deposits"] == 600
+
+
+def test_summary_year_matches_the_change_in_value():
+    """Gain de l'annee = valeur finale - valeur de depart - versements."""
+
+    from api.services.portfolio_summary import summarize
+
+    movements = [_move("initial", 5000, date(2025, 1, 2)), _move("withdrawal", 300, date(2026, 3, 1))]
+    dividends = [{"ex_date": "2025-09-01", "amount": 5}, {"ex_date": "2026-02-01", "amount": 7}]
+    lots = [
+        # Detenue depuis 2025 : dividendes 5 + 7.
+        _lot(dividends=120, net=600, dividend_list=dividends),
+        # Achetee en 2025, vendue en 2026.
+        _lot(symbol="B", sold=True, credited=True, end_date=date(2026, 4, 1), value=900, fees=20, net=-120),
+        # Achetee en 2026.
+        _lot(symbol="C", buy_date=date(2026, 5, 4), value=1100, fees=20, net=80)
+    ]
+    year = summarize(movements, lots, {"A": 130, "B": 95}.get, date(2026, 7, 2))["year"]
+
+    assert year["unrealized"] == 10 * (150 - 130) + 70 + 80
+    assert year["realized"] == 900 - 950
+    assert year["dividends"] == 70
+    assert year["fees"] == 20
+
+
+def test_year_close_is_kept_when_the_year_changes(tmp_path, monkeypatch):
+
+    from api.services.board_service import _year_close
+
+    december = {"ticker": "A", "date": "2025-12-31", "close": 100}
+
+    kept = _year_close(december, pd.Timestamp("2026-01-02"))
+    assert kept == {"year": 2026, "close": 100}
+
+    january = {"ticker": "A", "date": "2026-01-02", "close": 105, "year_close": kept}
+    assert _year_close(january, pd.Timestamp("2026-06-01")) == kept
+
+    # Trop ancien pour etre un cours de fin d'annee.
+    assert _year_close({**december, "date": "2025-10-01"}, pd.Timestamp("2026-01-02")) is None
+    assert _year_close(None, pd.Timestamp("2026-01-02")) is None
+
+
+def test_history_lists_every_operation(client):
+
+    headers = _signup(client)
+    _deposit(client, headers, 100_000)
+    position = _data(client.post(
+        f"{V1}/portfolio/positions", headers=headers, json={"symbol": "TEST", "quantity": 10}
+    ))["positions"][0]
+    body = _data(client.post(
+        f"{V1}/portfolio/positions/{position['id']}/sale", headers=headers,
+        json={"quantity": 4, "price": 1200, "date": date.today().isoformat()}
+    ))
+
+    # La vente partielle ne coupe pas l'achat en deux.
+    assert sorted((h["kind"], h["quantity"]) for h in body["history"] if h["quantity"]) == [("purchase", 10), ("sale", 4)]
+    assert body["history"][-1]["kind"] == "initial"
+
+
+# =========================================================
+# BOT
+# =========================================================
+
+def test_general_assistant_answers_without_a_stock(client, monkeypatch):
+
+    headers = _signup(client)
+    seen = {}
+
+    def answer(context, history, prompt):
+        seen.update(context=json.loads(context), prompt=prompt)
+        return iter(["Bonjour"])
+
+    monkeypatch.setattr(assistant_service, "stream_answer", answer)
+    monkeypatch.setitem(settings.ASSISTANT_DAILY_LIMITS, "free", 1)
+
+    question = {"messages": [{"role": "user", "content": "C'est quoi la BRVM ?"}]}
+    url = f"{V1}/assistant/stream"
+
+    assert _events(client.post(url, headers=headers, json=question)) == [
+        ("delta", {"text": "Bonjour"}), ("done", {"assistant": {"used": 1, "limit": 1}})
+    ]
+    assert any(stock["nom"] == "TEST" for stock in seen["context"]["signaux"])
+    assert seen["prompt"] == assistant_service.GENERAL_PROMPT
+
+    assert client.post(url, headers=headers, json=question).status_code == 429
+    assert client.post(url, json=question).status_code == 401

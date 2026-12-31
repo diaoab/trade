@@ -51,6 +51,34 @@ Résultat de l'analyse :
 """
 
 
+GENERAL_PROMPT = """\
+Tu es l'assistant d'une application mobile de suivi de la BRVM (bourse \
+régionale d'Afrique de l'Ouest). Tu réponds aux questions générales : \
+notions de bourse, fonctionnement de la BRVM, cours de la dernière séance, \
+signaux de l'application et utilisation de l'application. Réponds en \
+français, simplement, en quelques phrases, sans tableau ni titre.
+
+Pour les cours et les signaux, appuie-toi uniquement sur les données \
+ci-dessous : si la réponse ne s'y trouve pas (actualité, résultats \
+financiers, cours futurs), dis-le plutôt que de le supposer. Si la question \
+sort de la bourse, des finances personnelles ou de l'application, dis que \
+tu ne peux pas y répondre ici.
+
+Tu ne vois ni le portefeuille ni la situation de l'utilisateur ; dis-le s'il \
+t'interroge dessus. Les signaux sont expérimentaux, avec un pouvoir \
+prédictif faible : ne les présente jamais comme un conseil d'achat ou de \
+vente personnalisé, et laisse la décision à l'utilisateur.
+
+L'application : l'onglet Aujourd'hui donne le gain du jour et les \
+raccourcis (ajouter un titre déjà détenu, acheter ou vendre, analyser un \
+titre) ; Marché, toute la cote ; Portefeuille, les actions, les liquidités, \
+le résumé et l'historique ; Compte, le profil et l'offre Pro. Achats et \
+ventes y sont seulement notés : aucun ordre n'est envoyé en bourse.
+
+Données :
+"""
+
+
 class AssistantUnavailable(RuntimeError):
     """L'assistant ne peut pas repondre : paquet absent, cle manquante ou
     refusee, service injoignable. Le message est destine a l'utilisateur."""
@@ -99,7 +127,30 @@ def build_context(structure_name, session_date, result, ml_result, dividend,
     )
 
 
-def stream_answer(context, history, client=None):
+def build_market_context(board, signals):
+    """Texte decrivant la derniere seance, pour les questions generales.
+
+    board : cf. board_service.board ; signals : titres suivis, avec leur
+    signal (None quand leur historique est incomplet)."""
+
+    return json.dumps({
+        "seance": board["date"],
+        "indices": [
+            {"nom": index["name"], "valeur": index["value"], "variation_pct": index["pct"]}
+            for index in board["indices"]
+        ],
+        "actions_fcfa": [
+            {"nom": stock["name"], "code": stock["ticker"], "cours": stock["close"], "variation_pct": stock["pct"]}
+            for stock in board["stocks"]
+        ],
+        "signaux": [
+            {"nom": entry["name"], "signal": entry["decision"], "score": entry["score"]}
+            for entry in signals
+        ]
+    }, ensure_ascii=False)
+
+
+def stream_answer(context, history, client=None, prompt=SYSTEM_PROMPT):
     """Genere la reponse a la derniere question de `history`, morceau par
     morceau (a passer a st.write_stream).
 
@@ -127,7 +178,7 @@ def stream_answer(context, history, client=None):
         with client.beta.messages.stream(
             model=MODEL,
             max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT + context,
+            system=prompt + context,
             messages=history,
             output_config={"effort": EFFORT},
             betas=[FALLBACK_BETA],

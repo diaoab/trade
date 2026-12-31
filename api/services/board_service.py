@@ -85,11 +85,19 @@ def load():
 
 def save(page, day, now=None):
     """page : {"stocks", "indices"} (cf. sika_feed.parse_board). Un titre
-    absent de la page garde son dernier cours, a sa date."""
+    absent de la page garde son dernier cours, a sa date.
+
+    year_close : dernier cours de l'annee precedente, garde au passage a la
+    nouvelle annee ; il chiffre le gain de l'annee en cours."""
 
     date = day.strftime("%Y-%m-%d")
 
-    stocks = [{**stock, "date": date} for stock in page["stocks"]]
+    known = {stock["ticker"]: stock for stock in load()["stocks"]}
+
+    stocks = [
+        {**stock, "date": date, "year_close": _year_close(known.get(stock["ticker"]), day)}
+        for stock in page["stocks"]
+    ]
 
     present = {stock["ticker"] for stock in stocks}
 
@@ -103,6 +111,19 @@ def save(page, day, now=None):
         "stocks": stocks,
         "indices": page["indices"]
     }, ensure_ascii=False).encode("utf-8"))
+
+
+def _year_close(previous, day):
+
+    if previous is None:
+        return None
+
+    if pd.Timestamp(previous["date"]).year < day.year:
+        # Trop ancien, ce cours n'est pas celui de la fin de l'annee.
+        gap = (pd.Timestamp(day.year, 1, 1) - pd.Timestamp(previous["date"])).days
+        return {"year": day.year, "close": previous["close"]} if gap <= 15 else None
+
+    return previous.get("year_close")
 
 
 def is_stale(snapshot, now, session):

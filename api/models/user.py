@@ -67,6 +67,13 @@ class User(Base):
         default=utcnow
     )
 
+    portfolios: Mapped[List["Portfolio"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        order_by="Portfolio.id"
+    )
+
+    # Lignes de tous les portefeuilles.
     positions: Mapped[List["Position"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
@@ -77,6 +84,12 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
         order_by="Sale.sell_date.desc(), Sale.id.desc()"
+    )
+
+    cash_movements: Mapped[List["CashMovement"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        order_by="CashMovement.day.desc(), CashMovement.id.desc()"
     )
 
     @property

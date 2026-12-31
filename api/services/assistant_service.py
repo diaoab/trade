@@ -6,11 +6,17 @@ from datetime import datetime, timezone
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
-from core.engine.assistant_chat import AssistantUnavailable, build_context, stream_answer
+from core.engine.assistant_chat import (
+    GENERAL_PROMPT,
+    AssistantUnavailable,
+    build_context,
+    build_market_context,
+    stream_answer
+)
 
 from api.errors.app_error import ServiceUnavailableError, TooManyRequestsError, ValidationError
 from api.models import AssistantUsage
-from api.services import account_service, market_service
+from api.services import account_service, board_service, market_service
 from api.utils.logger import logger
 
 
@@ -91,6 +97,25 @@ def _event(name, data):
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def ask_general_stream(db, user, messages):
+    """Question generale (marche, notions, application), hors de l'analyse
+    d'un titre. Meme quota et memes evenements que ask_stream. Le
+    portefeuille de l'utilisateur n'est pas transmis."""
+
+    history = _clean_history(messages)
+
+    key = market_service.result_key("market", user.preferences)
+
+    context = build_market_context(
+        board_service.board(),
+        market_service.market_overview(user.preferences, key)
+    )
+
+    day = _reserve(db, user)
+
+    return _events(db, user, day, lambda: stream_answer(context, history, prompt=GENERAL_PROMPT))
+
+
 def ask_stream(db, user, symbol, messages):
     """Comme ask, mais la reponse part morceau par morceau (Server-Sent
     Events) : l'app affiche le texte pendant qu'il s'ecrit.
@@ -105,26 +130,27 @@ def ask_stream(db, user, symbol, messages):
 
     context, history, day = _prepare(db, user, symbol, messages)
 
-    def events():
+    return _events(db, user, day, lambda: stream_answer(context, history))
 
-        try:
-            for text in stream_answer(context, history):
-                yield _event("delta", {"text": text})
 
-        except AssistantUnavailable as error:
-            _release(db, user, day)
-            yield _event("error", {"message": str(error)})
-            return
+def _events(db, user, day, answer):
 
-        except Exception:
-            _release(db, user, day)
-            logger.exception("Assistant : echec pendant la reponse en flux")
-            yield _event("error", {"message": "L'assistant n'a pas pu répondre. Réessaie."})
-            return
+    try:
+        for text in answer():
+            yield _event("delta", {"text": text})
 
-        yield _event("done", {"assistant": account_service.assistant_quota(db, user)})
+    except AssistantUnavailable as error:
+        _release(db, user, day)
+        yield _event("error", {"message": str(error)})
+        return
 
-    return events()
+    except Exception:
+        _release(db, user, day)
+        logger.exception("Assistant : echec pendant la reponse en flux")
+        yield _event("error", {"message": "L'assistant n'a pas pu répondre. Réessaie."})
+        return
+
+    yield _event("done", {"assistant": account_service.assistant_quota(db, user)})
 
 
 def _reserve(db, user):

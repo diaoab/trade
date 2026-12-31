@@ -100,6 +100,25 @@ def assistant_stream(
         [message.model_dump() for message in body.messages]
     )
 
+    return _sse(events)
+
+
+def general_assistant_stream(
+    body: ChatIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db)
+):
+    """Question generale, sans titre choisi, en Server-Sent Events."""
+
+    return _sse(assistant_service.ask_general_stream(
+        db,
+        user,
+        [message.model_dump() for message in body.messages]
+    ))
+
+
+def _sse(events):
+
     return StreamingResponse(
         events,
         media_type="text/event-stream",
